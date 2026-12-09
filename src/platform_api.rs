@@ -69,6 +69,12 @@ impl GoveeApiClient {
     }
 
     pub async fn get_devices(&self) -> anyhow::Result<Vec<HttpDeviceInfo>> {
+        let mut devices = self.get_devices_unfiltered().await?;
+        restrict_group_capabilities(&mut devices);
+        Ok(devices)
+    }
+
+    async fn get_devices_unfiltered(&self) -> anyhow::Result<Vec<HttpDeviceInfo>> {
         cache_get(
             CacheGetOptions {
                 topic: "http-api",
@@ -539,13 +545,48 @@ impl GoveeApiClient {
     }
 }
 
+/// The sku Govee reports for a group defined in the Govee Home app.
+const GROUP_SKU: &str = "GeneralGroup";
+
+/// In December 2026 Govee began advertising brightness, colour and scene
+/// capabilities for app-defined groups, but its scene and state endpoints
+/// do not actually serve those devices: `/device/scenes` answers without
+/// `code` and with a null `msg`, while `/device/diy-scenes` and
+/// `/device/state` answer "devices not exist". That made scene discovery
+/// fail, which took the whole Home Assistant integration down with it.
+///
+/// Keep presenting groups the way they have always been presented:
+/// as a simple power switch.
+fn restrict_group_capabilities(devices: &mut [HttpDeviceInfo]) {
+    for device in devices.iter_mut() {
+        if device.sku == GROUP_SKU {
+            device
+                .capabilities
+                .retain(|cap| cap.kind == DeviceCapabilityKind::OnOff);
+        }
+    }
+}
+
+/// Govee's platform API began omitting `code` and sending `"msg": null`
+/// in replies for group devices (sku `GeneralGroup`) in December 2026.
+/// Neither field is used for anything, so treat null/missing as empty
+/// rather than failing the whole reply.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Deserialize, Serialize, Debug)]
 #[cfg_attr(debug_assertions, serde(deny_unknown_fields))]
 struct GetDeviceScenesResponse {
     #[serde(rename = "requestId")]
     pub request_id: String,
+    #[serde(default)]
     pub code: u32,
-    #[serde(rename = "msg")]
+    #[serde(rename = "msg", default, deserialize_with = "null_as_default")]
     pub message: String,
     pub payload: GetDeviceScenesResponsePayload,
 }
@@ -598,8 +639,9 @@ struct ControlDeviceCapability {
 struct ControlDeviceResponse {
     #[serde(rename = "requestId")]
     pub request_id: String,
+    #[serde(default)]
     pub code: u32,
-    #[serde(rename = "msg")]
+    #[serde(rename = "msg", default, deserialize_with = "null_as_default")]
     pub message: String,
 
     pub capability: ControlDeviceResponseCapability,
@@ -633,8 +675,9 @@ struct GetDeviceStateRequestPayload {
 struct GetDeviceStateResponse {
     #[serde(rename = "requestId")]
     pub request_id: String,
+    #[serde(default)]
     pub code: u32,
-    #[serde(rename = "msg")]
+    #[serde(rename = "msg", default, deserialize_with = "null_as_default")]
     pub message: String,
     pub payload: HttpDeviceState,
 }
@@ -1221,6 +1264,40 @@ mod test {
     fn get_device_scenes() {
         let resp: GetDeviceScenesResponse = from_json(&SCENE_LIST).unwrap();
         k9::assert_matches_snapshot!(format!("{resp:#?}"));
+    }
+
+    /// Reply captured 2026-12-09 for a group device: no `code`, `"msg": null`.
+    #[test]
+    fn get_device_scenes_group_null_msg() {
+        let resp: GetDeviceScenesResponse =
+            from_json(include_str!("../test-data/scenes-group-null-msg.json")).unwrap();
+        assert_eq!(resp.code, 0);
+        assert_eq!(resp.message, "");
+        assert_eq!(resp.payload.sku, "GeneralGroup");
+        assert_eq!(resp.payload.capabilities.len(), 1);
+    }
+
+    /// Device list captured 2026-12-09: groups now advertise brightness,
+    /// colour and scene capabilities that their endpoints do not serve.
+    #[test]
+    fn group_devices_are_restricted_to_power() {
+        let resp: GetDevicesResponse =
+            from_json(include_str!("../test-data/list_devices_group.json")).unwrap();
+        let mut devices = resp.data;
+        assert!(devices.iter().any(|d| d.supports_dynamic_scenes()));
+
+        restrict_group_capabilities(&mut devices);
+
+        for d in &devices {
+            if d.sku == GROUP_SKU {
+                assert!(!d.supports_dynamic_scenes());
+                assert_eq!(d.capabilities.len(), 1);
+                assert_eq!(d.capabilities[0].kind, DeviceCapabilityKind::OnOff);
+                assert_eq!(d.capabilities[0].instance, "powerSwitch");
+            } else {
+                assert!(d.capabilities.len() > 1, "non-group device left untouched");
+            }
+        }
     }
 
     const GET_DEVICE_STATE_EXAMPLE: &str = include_str!("../test-data/get_device_state.json");

@@ -107,7 +107,15 @@ pub struct SceneModeSelect {
 
 impl SceneModeSelect {
     pub async fn new(device: &ServiceDevice, state: &StateHandle) -> anyhow::Result<Option<Self>> {
-        let scenes = state.device_list_scenes(device).await?;
+        let scenes = match state.device_list_scenes(device).await {
+            Ok(scenes) => scenes,
+            Err(err) => {
+                // One device's scene list must not take the whole
+                // integration down; carry on without a scene selector.
+                log::error!("Unable to list scenes for {device}: {err:#}");
+                return Ok(None);
+            }
+        };
         if scenes.is_empty() {
             return Ok(None);
         }
